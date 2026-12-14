@@ -19,6 +19,8 @@ data class ThreadSummary(
   val latestRunCompletedAt: String = "",
   /** When the thread's run settled. A settled thread is finished, an idle one is not. */
   val settledAt: String = "",
+  /** Whether the server set the thread aside, so it stays out of the way. */
+  val settled: Boolean = false,
   /** Whether the agent is waiting for the user to answer something. */
   val needsAttention: Boolean = false,
   /** What the agent is waiting for, when it is waiting. */
@@ -29,10 +31,104 @@ data class ThreadSummary(
   val runtimeMode: String = "",
   /** How the agent talks to the user, which a new thread of the same project takes. */
   val interactionMode: String = "",
-)
+  /** The status of the activity run, when the thread has one running. */
+  val activityRunStatus: String = "",
+  /** Whether work the agent left running holds the thread's completion. */
+  val parkedAtIdle: Boolean = false,
+  /** How the thread stands to its parent: a subagent, a fork, or nothing. */
+  val relationshipToParent: String = "",
+  /** Whether the thread is a side chat of another thread. */
+  val sideChat: Boolean = false,
+  /** Where the thread came from: the user, the provider, or another agent. */
+  val creationSource: String = "",
+  /** The server the thread lives on, when the app follows more than one. */
+  val environmentId: String = "",
+  /** What the server calls itself, when the app follows more than one. */
+  val environmentLabel: String = "",
+) {
+  /**
+   * The status the thread's run is in, the way the desktop app reads it.
+   *
+   * An activity run is the run that is really going on, so it outranks the
+   * thread's own status. Work the agent left running holds the thread like a
+   * wait, and a held thread is idle.
+   */
+  val runStatus: String
+    get() = if (parkedAtIdle) "idle" else activityRunStatus.ifEmpty { status }
+
+  /** Whether the thread's run is still going. */
+  val runIsLive: Boolean
+    get() = runStatus in LIVE_RUN_STATUSES
+
+  companion object {
+    private val LIVE_RUN_STATUSES = setOf("preparing", "starting", "running", "waiting")
+  }
+}
 
 /** A project the server knows, by name. */
-data class ProjectChoice(val id: String, val title: String)
+data class ProjectChoice(val id: String, val title: String, val root: String = "")
+
+/**
+ * A thread's own name, with the server it lives on.
+ *
+ * The phone can follow more than one server, and two of them can hold a thread
+ * with the same id, so the server is part of the name.
+ */
+fun threadKey(thread: ThreadSummary): String = "${thread.environmentId}:${thread.id}"
+
+/**
+ * The projects the list can be narrowed to.
+ *
+ * The list comes from the server rather than from the threads on screen, so a
+ * project keeps its place in the filter even when every one of its threads is
+ * put away or belongs to a subagent. A thread whose project the server did not
+ * name is added, so no thread is left without a way to be found.
+ */
+fun projectChoices(
+  projectTitles: Map<String, String>,
+  projectRoots: Map<String, String>,
+  threads: List<ThreadSummary>,
+): List<ProjectChoice> =
+  (projectTitles.map { (id, title) -> ProjectChoice(id, title, projectRoots[id].orEmpty()) } +
+    threads.map { ProjectChoice(it.projectId, it.projectTitle) })
+    .distinctBy { it.id }
+    .sortedBy { it.title.lowercase() }
+
+/**
+ * The part of a project's path that tells it from the others with the same name.
+ *
+ * Two checkouts can share a folder name, and a chip that says only the name
+ * leaves the reader guessing which one the list is narrowed to. The shortest
+ * tail of the path that differs says it, and a project on its own needs none.
+ */
+fun distinguishingPaths(projects: List<ProjectChoice>): Map<String, String> {
+  val paths = mutableMapOf<String, String>()
+  for (group in projects.groupBy { it.title }.values) {
+    if (group.size < 2) continue
+    for (project in group) {
+      val segments = project.root.split('/').filter { it.isNotEmpty() }
+      if (segments.isEmpty()) continue
+      // The folder's own name is the title the reader already sees, so the
+      // path that tells them apart is the one above it.
+      val parents = segments.dropLast(1)
+      val others =
+        group
+          .filter { it.id != project.id }
+          .map { other -> other.root.split('/').filter { it.isNotEmpty() }.dropLast(1) }
+      var take = 2
+      while (take > 0) {
+        val tail = parents.takeLast(take).joinToString("/")
+        val clashes = others.any { it.takeLast(take).joinToString("/") == tail }
+        if (!clashes) {
+          paths[project.id] = tail
+          break
+        }
+        take--
+      }
+    }
+  }
+  return paths
+}
 
 enum class ChatRole { USER, ASSISTANT, SYSTEM }
 
@@ -105,6 +201,8 @@ data class SubagentSummary(
   val result: String,
   val startedAt: String,
   val completedAt: String,
+  /** The environment a delegated task runs in, when it runs in another one. */
+  val remoteEnvironmentId: String = "",
 )
 
 /** A branch or tag the host knows about in a checkout. */
@@ -116,32 +214,59 @@ data class BranchRef(
 )
 
 object PeerParsing {
+  /** A refresh of the provider's own credentials is not the user's business. */
+  private const val AUTH_REFRESH = "auth_refresh"
+
   fun thread(shell: JSONObject, projectTitles: Map<String, String>): ThreadSummary {
     val projectId = shell.optString("projectId")
     val lineage = shell.optJSONObject("lineage")
-    val relationshipToParent = lineage?.optString("relationshipToParent").orEmpty()
+    val relationshipToParent = lineage?.text("relationshipToParent").orEmpty()
     val sideChat = lineage?.optBoolean("sideChat") ?: false
     val pendingRequest = shell.optJSONObject("pendingRuntimeRequest")
+    val status = shell.optString("status")
     return ThreadSummary(
       id = shell.optString("id"),
       title = shell.optString("title").ifEmpty { "Untitled" },
       projectId = projectId,
       projectTitle = projectTitles[projectId] ?: projectId,
-      branch = if (shell.isNull("branch")) "" else shell.optString("branch"),
-      status = shell.optString("status"),
+      branch = shell.text("branch"),
+      status = status,
       updatedAt = shell.optString("updatedAt"),
       isListed = relationshipToParent != "subagent" && !sideChat,
-      parentThreadId = lineage?.optString("parentThreadId").orEmpty(),
-      worktreePath = if (shell.isNull("worktreePath")) "" else shell.optString("worktreePath"),
-      latestRunCompletedAt =
-        if (shell.isNull("latestRunCompletedAt")) "" else shell.optString("latestRunCompletedAt"),
-      settledAt = if (shell.isNull("settledAt")) "" else shell.optString("settledAt"),
-      needsAttention = pendingRequest != null,
+      parentThreadId = lineage?.text("parentThreadId").orEmpty(),
+      worktreePath = shell.text("worktreePath"),
+      latestRunCompletedAt = shell.text("latestRunCompletedAt"),
+      settledAt = shell.text("settledAt"),
+      settled = shell.text("settledOverride") == "settled" && shell.text("settledAt").isNotEmpty(),
+      needsAttention = pendingRequest != null && pendingRequest.optString("kind") != AUTH_REFRESH,
       pendingRequestKind = pendingRequest?.optString("kind").orEmpty(),
       modelSelection = shell.optJSONObject("modelSelection"),
       runtimeMode = shell.optString("runtimeMode"),
       interactionMode = shell.optString("interactionMode"),
+      activityRunStatus = shell.text("activityRunStatus"),
+      parkedAtIdle = shell.holdsCompletion() && status != "failed",
+      relationshipToParent = relationshipToParent,
+      sideChat = sideChat,
+      creationSource = shell.optString("creationSource"),
     )
+  }
+
+  /**
+   * Whether work the agent left running holds the thread's completion.
+   *
+   * A command or a monitor is as often a dev server as a wait, so it holds only
+   * when the agent marked it awaited. A subagent or a background task holds on
+   * its own.
+   */
+  private fun JSONObject.holdsCompletion(): Boolean {
+    val tasks = optJSONArray("pendingBackgroundTasks") ?: return false
+    for (index in 0 until tasks.length()) {
+      val task = tasks.optJSONObject(index) ?: continue
+      if (task.optBoolean("awaited")) return true
+      val kind = task.optString("kind")
+      if (kind == "subagent" || kind == "background_task") return true
+    }
+    return false
   }
 
   /** Reads the messages of a thread out of a thread projection. */
@@ -373,19 +498,31 @@ object PeerParsing {
   }
 
   fun subagent(subagent: JSONObject): SubagentSummary? {
-    val id = subagent.optString("id")
+    val id = subagent.text("id")
     if (id.isEmpty()) return null
-    val title = subagent.optString("title")
+    // A task that runs in another environment has no child thread here; it
+    // names the thread it runs as over there.
+    val remote = subagent.optJSONObject("remoteChild")
+    val title =
+      subagent
+        .text("title")
+        .ifEmpty { remote?.text("title").orEmpty() }
+        .ifEmpty { subagent.text("prompt").take(60) }
     return SubagentSummary(
       id = id,
-      parentNodeId = subagent.optString("parentNodeId"),
-      childThreadId = subagent.optString("childThreadId"),
-      title = title.ifEmpty { subagent.optString("prompt").take(60) },
-      status = subagent.optString("status"),
-      progress = subagent.optString("progress"),
-      result = subagent.optString("result"),
-      startedAt = subagent.optString("startedAt"),
-      completedAt = subagent.optString("completedAt"),
+      parentNodeId = subagent.text("parentNodeId"),
+      childThreadId = subagent.text("childThreadId").ifEmpty { remote?.text("threadId").orEmpty() },
+      title = title,
+      status = subagent.text("status"),
+      progress = subagent.text("progress"),
+      result = subagent.text("result"),
+      startedAt = subagent.text("startedAt"),
+      completedAt = subagent.text("completedAt"),
+      remoteEnvironmentId = remote?.text("environmentId").orEmpty(),
     )
   }
+
+  /** A text field the server may leave empty: a JSON null means the same as absent. */
+  private fun JSONObject.text(name: String): String =
+    if (isNull(name)) "" else optString(name)
 }

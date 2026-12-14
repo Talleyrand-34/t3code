@@ -22,6 +22,23 @@ android {
     }
   }
 
+  signingConfigs {
+    getByName("debug") {
+      // The debug keystore is per machine, so a build on another box signs with
+      // a different key and cannot install over the first one. The build lane
+      // passes the key it wants signed with.
+      val keystore = providers.gradleProperty("debugKeystore").orNull
+      if (keystore != null) {
+        // `file` resolves against this module, so an absolute path is used as it
+        // is given and a relative one against the repository root.
+        storeFile = file(keystore).takeIf { it.exists() } ?: rootProject.file(keystore)
+        storePassword = "android"
+        keyAlias = "androiddebugkey"
+        keyPassword = "android"
+      }
+    }
+  }
+
   compileOptions {
     sourceCompatibility = JavaVersion.VERSION_17
     targetCompatibility = JavaVersion.VERSION_17
@@ -48,6 +65,7 @@ dependencies {
   implementation(libs.androidx.core.ktx)
   implementation(libs.androidx.activity.compose)
   implementation(libs.androidx.lifecycle.runtime.ktx)
+  implementation(libs.androidx.lifecycle.process)
   implementation(libs.androidx.lifecycle.viewmodel.compose)
   implementation(platform(libs.androidx.compose.bom))
   implementation(libs.androidx.compose.ui)

@@ -12,7 +12,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
-import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.core.app.ActivityCompat
 import com.t3tools.peer.data.PeerStore
 import com.t3tools.peer.model.PeerAppearance
@@ -40,10 +39,12 @@ class MainActivity : ComponentActivity() {
       statusBarStyle = systemBarStyle(dark),
       navigationBarStyle = systemBarStyle(dark),
     )
-    PeerNotifications.ensureChannel(this)
+    PeerNotifications.ensureChannels(this)
     askForNotifications()
     setContent {
-      val viewModel: PeerViewModel = viewModel()
+      // The connection belongs to the app, not to this screen, so the agent's
+      // work keeps reaching the phone while the app is in the background.
+      val viewModel: PeerViewModel = (application as PeerApplication).runtime.viewModel
       LaunchedEffect(threadToOpen.value) {
         threadToOpen.value?.let { viewModel.openThreadById(it) }
       }

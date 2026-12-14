@@ -88,6 +88,7 @@ fun ThreadListScreen(viewModel: PeerViewModel, modifier: Modifier = Modifier) {
       )
       ProjectFilter(
         projects = viewModel.projects,
+        paths = viewModel.projectPaths,
         selectedProjectId = viewModel.selectedProjectId,
         onSelect = { viewModel.selectProject(it) },
       )
@@ -116,20 +117,29 @@ fun ThreadListScreen(viewModel: PeerViewModel, modifier: Modifier = Modifier) {
           )
         }
       } else {
+        val counts = remember(rows) { rows.groupingBy { it.state }.eachCount() }
         LazyColumn(
           state = listState,
           modifier = Modifier.fillMaxSize(),
           contentPadding = bottomPadding(),
         ) {
-          itemsIndexed(rows, key = { _, row -> row.thread.id }) { index, row ->
-            if (rows.getOrNull(index - 1)?.state != row.state) {
-              GroupHeader(row.state)
+          itemsIndexed(rows, key = { _, row -> "${row.state.name}:${row.thread.id}" }) { index, row ->
+            val firstOfGroup = rows.getOrNull(index - 1)?.state != row.state
+            if (firstOfGroup) {
+              GroupHeader(
+                state = row.state,
+                count = counts[row.state] ?: 0,
+                collapsed = row.state in viewModel.collapsedGroups,
+                onToggle = { viewModel.toggleGroup(row.state) },
+              )
             }
-            ThreadRow(
-              row = row,
-              onOpen = { viewModel.openThread(row.thread) },
-              onHold = { actionsFor = row.thread },
-            )
+            if (row.state !in viewModel.collapsedGroups) {
+              ThreadRow(
+                row = row,
+                onOpen = { viewModel.openThread(row.thread) },
+                onHold = { actionsFor = row.thread },
+              )
+            }
           }
         }
       }
@@ -294,53 +304,95 @@ private fun SearchField(query: String, onQueryChange: (String) -> Unit) {
   }
 }
 
-/** The projects the list can be narrowed to. */
+/**
+ * The projects the list can be narrowed to.
+ *
+ * The row is always there, so the reader can see that the list is narrowed and
+ * widen it again. The "All" chip stands outside the scroll, so the way back to
+ * every project is on the screen whatever was picked.
+ */
 @Composable
 private fun ProjectFilter(
   projects: List<ProjectChoice>,
+  paths: Map<String, String>,
   selectedProjectId: String?,
   onSelect: (String?) -> Unit,
 ) {
-  if (projects.size < 2) return
-  val palette = LocalPeerPalette.current
-  LazyRow(
-    modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
-    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 20.dp),
-    horizontalArrangement = Arrangement.spacedBy(8.dp),
+  val rowState = rememberLazyListState()
+  // The project that is picked is brought into sight, so the narrow one is
+  // never a name that has scrolled away.
+  LaunchedEffect(selectedProjectId) {
+    val index = projects.indexOfFirst { it.id == selectedProjectId }
+    if (index >= 0) rowState.scrollToItem(index)
+  }
+  if (projects.isEmpty()) return
+  Row(
+    modifier = Modifier.fillMaxWidth().padding(top = 10.dp, start = 20.dp, end = 20.dp),
+    verticalAlignment = Alignment.CenterVertically,
   ) {
-    item {
-      ProjectChip(
-        label = "All",
-        selected = selectedProjectId == null,
-        onClick = { onSelect(null) },
-      )
-    }
-    items(projects, key = { it.id }) { project ->
-      ProjectChip(
-        label = project.title,
-        selected = selectedProjectId == project.id,
-        onClick = { onSelect(project.id) },
-      )
+    ProjectChip(
+      label = "All",
+      path = "",
+      selected = selectedProjectId == null,
+      onClick = { onSelect(null) },
+    )
+    LazyRow(
+      state = rowState,
+      modifier = Modifier.weight(1f),
+      contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 0.dp),
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      items(projects, key = { it.id }) { project ->
+        ProjectChip(
+          label = project.title,
+          path = paths[project.id].orEmpty(),
+          selected = selectedProjectId == project.id,
+          onClick = { onSelect(project.id) },
+        )
+      }
     }
   }
 }
 
+/**
+ * A project's name, and where it lives when another project shares the name.
+ *
+ * Two checkouts can be called the same thing, and the reader has to know which
+ * one the list is narrowed to.
+ */
 @Composable
-private fun ProjectChip(label: String, selected: Boolean, onClick: () -> Unit) {
+private fun ProjectChip(
+  label: String,
+  path: String,
+  selected: Boolean,
+  onClick: () -> Unit,
+) {
   val palette = LocalPeerPalette.current
-  Text(
-    label,
-    fontSize = 13.sp,
-    color = if (selected) palette.onPrimary else palette.foreground,
-    maxLines = 1,
-    overflow = TextOverflow.Ellipsis,
+  Column(
     modifier =
       Modifier
-        .clip(CircleShape)
+        .clip(RoundedCornerShape(12.dp))
         .background(if (selected) palette.primary else palette.grouped)
         .clickable(onClick = onClick)
         .padding(horizontal = 12.dp, vertical = 6.dp),
-  )
+  ) {
+    Text(
+      label,
+      fontSize = 13.sp,
+      color = if (selected) palette.onPrimary else palette.foreground,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+    )
+    if (path.isNotEmpty()) {
+      Text(
+        path,
+        fontSize = 10.sp,
+        color = if (selected) palette.onPrimary else palette.muted,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+    }
+  }
 }
 
 /** A short notice about what just happened, with a way to take it back. */
@@ -378,7 +430,7 @@ private fun NoticeBar(notice: String?, onUndo: () -> Unit) {
 private fun ThreadRow(row: ThreadListRow, onOpen: () -> Unit, onHold: () -> Unit) {
   val palette = LocalPeerPalette.current
   val thread = row.thread
-  val status = threadStateLabel(thread) ?: if (justFinished(thread.latestRunCompletedAt)) "Finished" else null
+  val status = rowLabel(row)
   Column(
     modifier =
       Modifier
@@ -397,6 +449,16 @@ private fun ThreadRow(row: ThreadListRow, onOpen: () -> Unit, onHold: () -> Unit
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
       )
+      if (thread.environmentLabel.isNotEmpty()) {
+        Spacer(Modifier.width(7.dp))
+        Text(
+          thread.environmentLabel,
+          style = MaterialTheme.typography.labelMedium,
+          color = palette.muted,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
       Spacer(Modifier.weight(1f))
       Text(
         relativeTime(thread.updatedAt),
@@ -413,6 +475,15 @@ private fun ThreadRow(row: ThreadListRow, onOpen: () -> Unit, onHold: () -> Unit
         overflow = TextOverflow.Ellipsis,
         modifier = Modifier.weight(1f),
       )
+      if (status != null) {
+        Spacer(Modifier.width(8.dp))
+        Text(
+          status,
+          style = MaterialTheme.typography.labelMedium,
+          color = statusColor(thread.runStatus, palette),
+          modifier = Modifier.padding(top = 3.dp),
+        )
+      }
       if (thread.needsAttention) {
         Spacer(Modifier.width(8.dp))
         Box(
@@ -422,14 +493,6 @@ private fun ThreadRow(row: ThreadListRow, onOpen: () -> Unit, onHold: () -> Unit
               .clip(CircleShape)
               .background(palette.danger)
               .padding(top = 6.dp),
-        )
-      } else if (status != null) {
-        Spacer(Modifier.width(8.dp))
-        Text(
-          status,
-          style = MaterialTheme.typography.labelMedium,
-          color = statusColor(thread.status, palette),
-          modifier = Modifier.padding(top = 3.dp),
         )
       }
     }
@@ -461,23 +524,53 @@ private fun statusColor(status: String, palette: PeerPalette) =
     else -> palette.primary
   }
 
-/** The group's name, as the desktop app heads its sections. */
+/** The group's name, as the desktop app heads its sections, with a fold for it. */
 @Composable
-private fun GroupHeader(state: ThreadState) {
+private fun GroupHeader(
+  state: ThreadState,
+  count: Int,
+  collapsed: Boolean,
+  onToggle: () -> Unit,
+) {
   val palette = LocalPeerPalette.current
-  Text(
-    when (state) {
-      ThreadState.ATTENTION -> "Needs you"
-      ThreadState.WORKING -> "Working"
-      ThreadState.FINISHED -> "Finished"
-      ThreadState.IDLE -> "Idle"
-    },
-    style = MaterialTheme.typography.labelMedium,
-    fontWeight = FontWeight.SemiBold,
-    color = palette.muted,
-    modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 14.dp, bottom = 4.dp),
-  )
+  Row(
+    verticalAlignment = Alignment.CenterVertically,
+    modifier =
+      Modifier
+        .fillMaxWidth()
+        .clickable(onClick = onToggle)
+        .padding(start = 20.dp, end = 20.dp, top = 14.dp, bottom = 4.dp),
+  ) {
+    Text(
+      groupName(state),
+      style = MaterialTheme.typography.labelMedium,
+      fontWeight = FontWeight.SemiBold,
+      color = palette.muted,
+    )
+    Spacer(Modifier.width(6.dp))
+    Text(
+      count.toString(),
+      style = MaterialTheme.typography.labelMedium,
+      color = palette.muted,
+      modifier = Modifier.weight(1f),
+    )
+    Text(
+      if (collapsed) "Show" else "Hide",
+      style = MaterialTheme.typography.labelMedium,
+      color = palette.primary,
+    )
+  }
 }
+
+/** The group's name, as the desktop app heads its sections. */
+private fun groupName(state: ThreadState): String =
+  when (state) {
+    ThreadState.WORKING -> "Working"
+    ThreadState.ATTENTION -> "Needs you"
+    ThreadState.FINISHED -> "Finished"
+    ThreadState.IDLE -> "Idle"
+    ThreadState.SETTLED -> "Settled"
+  }
 
 /** The project's square mark, as the official app shows beside a thread. */
 @Composable

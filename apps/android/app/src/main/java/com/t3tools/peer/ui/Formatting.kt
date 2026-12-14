@@ -2,10 +2,12 @@ package com.t3tools.peer.ui
 
 import java.time.Duration
 import java.time.Instant
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeParseException
 import java.util.Locale
 import com.t3tools.peer.model.SubagentSummary
+import com.t3tools.peer.model.ThreadListRow
 import com.t3tools.peer.model.ThreadState
 import com.t3tools.peer.model.ThreadSummary
 
@@ -40,11 +42,28 @@ fun subagentStatusLabel(subagent: SubagentSummary): String =
  * an idle thread says nothing, so a quiet thread does not look like a busy one.
  */
 fun threadStateLabel(thread: ThreadSummary): String? =
-  statusLabel(thread.status)
+  statusLabel(thread.runStatus)
     ?: when (ThreadState.of(thread)) {
       ThreadState.FINISHED -> "Finished"
+      ThreadState.SETTLED -> "Settled"
       else -> null
     }
+
+/**
+ * What a row says, given the group it is listed under.
+ *
+ * A row under the threads that need the user says what it waits for, and a row
+ * under the working threads says the agent is on it.
+ */
+fun rowLabel(row: ThreadListRow): String? =
+  when (row.state) {
+    ThreadState.ATTENTION ->
+      when (row.thread.pendingRequestKind) {
+        "user_input" -> "Waiting for your answer"
+        else -> "Waiting for your approval"
+      }
+    else -> threadStateLabel(row.thread) ?: if (justFinished(row.thread.latestRunCompletedAt)) "Finished" else null
+  }
 
 /**
  * A run that finished a moment ago. The list points it out, so a turn that
@@ -88,7 +107,9 @@ fun relativeTime(isoTimestamp: String, now: Instant = Instant.now()): String {
     minutes < 60 -> "${minutes}m"
     elapsed.toHours() < 24 -> "${elapsed.toHours()}h"
     elapsed.toDays() < 7 -> "${elapsed.toDays()}d"
-    else -> DateTimeFormatter.ofPattern("d MMM", Locale.getDefault()).format(moment)
+    else ->
+      DateTimeFormatter.ofPattern("d MMM", Locale.getDefault())
+        .format(moment.atZone(ZoneId.systemDefault()))
   }
 }
 
@@ -101,5 +122,5 @@ fun clockTime(isoTimestamp: String): String {
       return ""
     }
   return DateTimeFormatter.ofPattern("h:mm a", Locale.getDefault())
-    .format(moment.atZone(java.time.ZoneId.systemDefault()))
+    .format(moment.atZone(ZoneId.systemDefault()))
 }

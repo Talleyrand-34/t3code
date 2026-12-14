@@ -155,7 +155,7 @@ fun SettingsSheet(viewModel: PeerViewModel) {
         modifier =
           Modifier.clickable {
             viewModel.hideSettings()
-            viewModel.forgetServer()
+            viewModel.forgetServers()
           }.padding(vertical = 6.dp),
       )
       Spacer(Modifier.height(12.dp))

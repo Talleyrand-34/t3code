@@ -11,13 +11,18 @@ one connection, lists the server's threads, opens one, and sends messages.
 ## What it does
 
 - Pair with a server using the one-time code from `t3 pair`, or open a pairing
-  link with the app.
+  link with the app. The app can follow several servers at once: pair with each
+  one and the threads of all of them are in one list, the way the desktop app
+  has them, with each thread naming the server it lives on.
 - List the threads on that server, with their project and state. The list is
-  grouped the way the desktop app groups it: the threads that wait for you,
-  then the ones that are working, then the ones that finished, then the idle
-  ones, and every project wears a colour and a monogram of its own.
+  grouped the way the desktop app groups it: the ones that are working, then
+  the ones that wait for you, then the ones that finished, then the idle ones,
+  and last the ones that were set aside. Every group folds away, and every
+  project wears a colour and a monogram of its own.
 - Narrow the list to one project, and search it: a thread whose own title
-  matches comes first, and the ones a message inside them matched follow.
+  matches comes first, and the ones a message inside them matched follow. The
+  project filter is always there, so the list can always be widened again, and
+  two checkouts that share a name are told apart by where they live.
 - Answer a question the agent asked on the thread, or pick one of the options
   it offered.
 - Approve what the agent asks for, on the thread: allow it once, allow it for
@@ -38,7 +43,13 @@ one connection, lists the server's threads, opens one, and sends messages.
   while nothing else is working.
 - Stay connected: the session is kept, a dropped socket reconnects on its own,
   and a host that goes away is noticed.
-- Get a notification when the agent needs you, as long as the app is running.
+- Get a notification when the agent needs you, when a thread's work ends, and
+  when it fails. Each thread says its own name, and threads that wait together
+  are counted in one place.
+- Keep hearing from the agent while the app is in the background: the
+  connection lives in a foreground service, so the card in the notification
+  shade says what the agent is doing and the phone hears about work that
+  finishes while you are elsewhere.
 - Start a new thread from the phone, on the model and mode the project uses.
 - Paint itself light, dark, or follow the system, from the settings sheet.
 - Move the thread to another branch, from the branch in its header.
@@ -90,6 +101,12 @@ cd apps/android
 ANDROID_HOME=/path/to/android-sdk ./gradlew assembleDebug
 ```
 
+Or from the repository root, on a box that has the SDK:
+
+```bash
+make apk-remote REMOTE_HOST=root@<box> REMOTE_SDK=/root/Android/Sdk
+```
+
 The APK lands in `app/build/outputs/apk/debug/app-debug.apk`. Install it with
 `adb install -r app/build/outputs/apk/debug/app-debug.apk`, or copy it to the
 phone and open it there.
@@ -98,6 +115,13 @@ The `-r` matters: it replaces the app instead of removing it first, so the
 pairing survives the update. The one thing that does clear the pairing is
 removing the app, which Android also demands when the new APK is signed with a
 different key.
+
+That last rule is why the build lane signs with `~/.android/debug.keystore` on
+this machine and sends it to the box: a keystore of the box's own would make
+the APK a different app as far as Android is concerned, and the update would be
+refused with `INSTALL_FAILED_UPDATE_INCOMPATIBLE`. The phone then says the
+update was detected and that it was not installed, which is the same thing said
+twice.
 
 ## How the connection works
 

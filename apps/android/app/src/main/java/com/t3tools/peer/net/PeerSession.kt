@@ -470,7 +470,10 @@ class PeerSession private constructor(
       savedToken: String?,
     ): Pair<String, String> {
       if (!savedToken.isNullOrBlank()) {
-        val ticket = runCatching { auth.websocketTicket(endpoint, savedToken) }.getOrNull()
+        // A refusal means the session is gone and the code has to be used
+        // again. A server that did not answer is a different thing: the session
+        // is still good, and the caller tries it again.
+        val ticket = auth.websocketTicket(endpoint, savedToken)
         if (ticket != null) return savedToken to ticket
       }
       val token = auth.accessToken(endpoint)
@@ -487,7 +490,9 @@ class PeerSession private constructor(
       onClosed: (reason: String) -> Unit = {},
       http: OkHttpClient = defaultHttpClient(),
     ): PeerSession {
-      val auth = PeerAuth(http)
+      // The two calls before the socket opens have their own client: the
+      // socket waits forever, but a request must not.
+      val auth = PeerAuth()
       // A saved session outlives the app, so the phone comes back without a
       // new pairing code. It only falls back to the code when the server
       // refuses the session.

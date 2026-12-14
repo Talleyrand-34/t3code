@@ -51,6 +51,17 @@ class PeerSearchTest {
   }
 
   @Test
+  fun `a thread that works and waits for the user has a row in each group`() {
+    val threads =
+      listOf(thread(id = "thread-1", title = "One", status = "running").copy(needsAttention = true))
+
+    val rows = PeerSearch.rows(threads, PeerSearch.fold(""), emptyList())
+
+    assertEquals(listOf(ThreadState.WORKING, ThreadState.ATTENTION), rows.map { it.state })
+    assertEquals(listOf("thread-1", "thread-1"), rows.map { it.thread.id })
+  }
+
+  @Test
   fun `without a search every thread is a row of its own`() {
     val threads = listOf(thread(id = "thread-1", title = "One"), thread(id = "thread-2", title = "Two"))
 

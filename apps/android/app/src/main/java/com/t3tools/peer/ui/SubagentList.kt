@@ -36,6 +36,7 @@ fun SubagentList(
   subagents: List<SubagentSummary>,
   collapsed: Boolean = false,
   onToggle: () -> Unit = {},
+  onOpen: (String) -> Unit = {},
 ) {
   if (subagents.isEmpty()) return
   val palette = LocalPeerPalette.current
@@ -62,7 +63,16 @@ fun SubagentList(
     }
     if (collapsed) return
     subagents.forEach { subagent ->
-      Column(modifier = Modifier.fillMaxWidth()) {
+      Column(
+        modifier =
+          Modifier
+            .fillMaxWidth()
+            // A subagent that asks something is answered in its own thread, so
+            // the row opens it.
+            .clickable(enabled = subagent.childThreadId.isNotEmpty()) {
+              onOpen(subagent.childThreadId)
+            },
+      ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
           Box(
             modifier =

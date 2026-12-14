@@ -41,6 +41,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -121,6 +122,38 @@ fun ConnectScreen(viewModel: PeerViewModel, modifier: Modifier = Modifier) {
         color = palette.muted,
       )
 
+      if (viewModel.pairedServers.isNotEmpty()) {
+        Spacer(Modifier.height(4.dp))
+        Text(
+          "The app follows these servers, and shows the threads of all of " +
+            "them in one list.",
+          style = MaterialTheme.typography.labelMedium,
+          color = palette.muted,
+        )
+        for (pairing in viewModel.pairedServers) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Text(
+              pairing.serverInput,
+              style = MaterialTheme.typography.bodyMedium,
+              color = palette.foreground,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+              "Forget",
+              style = MaterialTheme.typography.labelMedium,
+              color = palette.primary,
+              modifier = Modifier.clickable { viewModel.forgetPairing(pairing.serverInput) },
+            )
+          }
+        }
+      }
+
       Spacer(Modifier.height(2.dp))
 
       Box(
@@ -140,7 +173,7 @@ fun ConnectScreen(viewModel: PeerViewModel, modifier: Modifier = Modifier) {
           )
         } else {
           Text(
-            "Connect",
+            if (viewModel.pairedServers.isEmpty()) "Connect" else "Connect to these servers",
             fontSize = 15.sp,
             fontWeight = FontWeight.Medium,
             color = palette.screen,

@@ -14,11 +14,13 @@ object ThreadOrdering {
   /**
    * The moment a thread is sorted by.
    *
-   * A finished thread is sorted by the moment its run settled, the way the desktop
-   * app sorts it. Every other thread is sorted by the moment it was last touched.
+   * A finished or settled thread is sorted by the moment its run settled, the way
+   * the desktop app sorts it. Every other thread is sorted by the moment it was
+   * last touched.
    */
   fun sortMillis(thread: ThreadSummary): Long {
-    if (ThreadState.of(thread) == ThreadState.FINISHED) {
+    val state = ThreadState.of(thread)
+    if (state == ThreadState.FINISHED || state == ThreadState.SETTLED) {
       val settled = millis(thread.settledAt)
       if (settled != 0L) return settled
       val completed = millis(thread.latestRunCompletedAt)

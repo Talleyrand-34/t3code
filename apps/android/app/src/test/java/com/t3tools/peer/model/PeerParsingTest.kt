@@ -236,6 +236,123 @@ class PeerParsingTest {
   }
 
   @Test
+  fun `a thread the server set aside is settled`() {
+    val shell =
+      thread(id = "thread-1")
+        .put("settledOverride", "settled")
+        .put("settledAt", "2026-12-11T09:00:00.000Z")
+
+    assertTrue(PeerParsing.thread(shell, emptyMap()).settled)
+  }
+
+  @Test
+  fun `a thread the server did not set aside is not settled`() {
+    val shell = thread(id = "thread-1").put("settledOverride", JSONObject.NULL)
+
+    assertFalse(PeerParsing.thread(shell, emptyMap()).settled)
+  }
+
+  @Test
+  fun `a thread without a parent says so`() {
+    val shell =
+      thread(id = "thread-1")
+        .put(
+          "lineage",
+          JSONObject()
+            .put("parentThreadId", JSONObject.NULL)
+            .put("relationshipToParent", JSONObject.NULL)
+            .put("rootThreadId", "thread-1"),
+        )
+
+    val summary = PeerParsing.thread(shell, emptyMap())
+
+    assertEquals("", summary.parentThreadId)
+    assertEquals("", summary.relationshipToParent)
+    assertTrue(summary.isListed)
+  }
+
+  @Test
+  fun `the run of a thread is the activity run when it has one`() {
+    val shell = thread(id = "thread-1").put("status", "idle").put("activityRunStatus", "running")
+
+    assertEquals("running", PeerParsing.thread(shell, emptyMap()).runStatus)
+  }
+
+  @Test
+  fun `work the agent left running holds the thread`() {
+    val shell =
+      thread(id = "thread-1")
+        .put("status", "running")
+        .put(
+          "pendingBackgroundTasks",
+          JSONArray().put(JSONObject().put("taskId", "task-1").put("kind", "subagent")),
+        )
+
+    assertEquals("idle", PeerParsing.thread(shell, emptyMap()).runStatus)
+  }
+
+  @Test
+  fun `a dev server the agent left running does not hold the thread`() {
+    val shell =
+      thread(id = "thread-1")
+        .put("status", "running")
+        .put(
+          "pendingBackgroundTasks",
+          JSONArray().put(JSONObject().put("taskId", "task-1").put("kind", "command")),
+        )
+
+    assertEquals("running", PeerParsing.thread(shell, emptyMap()).runStatus)
+  }
+
+  @Test
+  fun `a subagent with no title names the task it runs there`() {
+    val projection =
+      JSONObject().put(
+        "subagents",
+        JSONArray().put(
+          JSONObject()
+            .put("id", "node-1")
+            .put("title", JSONObject.NULL)
+            .put("childThreadId", JSONObject.NULL)
+            .put(
+              "remoteChild",
+              JSONObject()
+                .put("environmentId", "env-1")
+                .put("threadId", "thread-9")
+                .put("label", "t3-agent")
+                .put("title", "Audit the cluster"),
+            ),
+        ),
+      )
+
+    val subagent = PeerParsing.subagents(projection).single()
+
+    assertEquals("Audit the cluster", subagent.title)
+    assertEquals("thread-9", subagent.childThreadId)
+    assertEquals("env-1", subagent.remoteEnvironmentId)
+  }
+
+  @Test
+  fun `a subagent with no title of its own falls back to its prompt`() {
+    val projection =
+      JSONObject().put(
+        "subagents",
+        JSONArray().put(
+          JSONObject()
+            .put("id", "node-1")
+            .put("title", JSONObject.NULL)
+            .put("result", JSONObject.NULL)
+            .put("prompt", "Look at the logs"),
+        ),
+      )
+
+    val subagent = PeerParsing.subagents(projection).single()
+
+    assertEquals("Look at the logs", subagent.title)
+    assertEquals("", subagent.result)
+  }
+
+  @Test
   fun `a message keeps the photos it carries`() {
     val item =
       JSONObject()

@@ -99,6 +99,7 @@ An empty database is a bad test. Seed your worktree's `.t3` with a copy of real 
 ## Verifying
 
 - Before you push, run `vp run check:changed`. It runs CI's fast checks for changed files: format, lint, knip, typecheck of affected packages and dependents, tests beside changes, and the cross-file checks those miss. CI still runs the full test suites.
+- The T3 Peer Android app (`apps/android`) builds and tests through the Makefile, and both have a remote lane: `make apk` / `make apk-test` here, `make apk-remote` / `make apk-test-remote REMOTE_HOST=root@<box> REMOTE_SDK=/path/to/sdk` on a box that has the Android SDK. The remote job runs under `nohup` with its streams detached and the Makefile polls its log, so a lost ssh session does not kill a build halfway. Hand the build to a subagent and let it poll. `scripts/remote-check.sh` reports what a box has, so a new one is wired up without guessing. The lane signs the APK with `~/.android/debug.keystore` from this machine and sends it to the box, because Android refuses an update whose signature differs from the installed app's.
 - While you iterate, run `vp test run <files>`. For big files, add `-t "<name>"`.
 - Use `vp run typecheck`; it caches per package. Each package runs `effect-tsgo tsrs --noEmit`, the Rust TypeScript 7 checker with Effect's diagnostics built in. There is no `typescript` package to run.
 - Run `node -e` snippets from `apps/server` or the owning package. `effect` does not resolve from the repo root.

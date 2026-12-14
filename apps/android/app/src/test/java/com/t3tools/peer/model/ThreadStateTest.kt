@@ -18,6 +18,16 @@ class ThreadStateTest {
   }
 
   @Test
+  fun `a thread the server set aside is settled`() {
+    assertEquals(
+      ThreadState.SETTLED,
+      ThreadState.of(
+        thread(status = "idle", settledAt = "2026-11-11T09:00:00.000Z", settled = true)
+      ),
+    )
+  }
+
+  @Test
   fun `a thread that never ran is idle`() {
     assertEquals(ThreadState.IDLE, ThreadState.of(thread(status = "idle")))
   }
@@ -36,6 +46,60 @@ class ThreadStateTest {
     val ordered = orderThreads(listOf(idle, finished, working))
 
     assertEquals(listOf("working", "finished", "idle"), ordered.map { it.id })
+  }
+
+  @Test
+  fun `the groups come in the order the reader wants them`() {
+    val working = thread(id = "working", status = "running")
+    val waiting = thread(id = "waiting", status = "idle").copy(needsAttention = true)
+    val finished = thread(id = "finished", status = "idle", latestRunCompletedAt = "2026-11-11T09:00:00.000Z")
+    val idle = thread(id = "idle", status = "idle")
+    val settled =
+      thread(
+        id = "settled",
+        status = "idle",
+        settledAt = "2026-11-11T09:00:00.000Z",
+        settled = true,
+      )
+
+    val ordered = orderThreads(listOf(settled, idle, finished, waiting, working))
+
+    assertEquals(listOf("working", "waiting", "finished", "idle", "settled"), ordered.map { it.id })
+  }
+
+  @Test
+  fun `a thread that waits for the user comes after the working ones`() {
+    val waiting = thread(id = "waiting", status = "idle").copy(needsAttention = true)
+    val working = thread(id = "working", status = "running")
+
+    val ordered = orderThreads(listOf(working, waiting))
+
+    assertEquals(listOf("working", "waiting"), ordered.map { it.id })
+    assertEquals(ThreadState.ATTENTION, ThreadState.of(waiting))
+  }
+
+  @Test
+  fun `a thread that works and waits for the user is in both groups`() {
+    // The agent is busy with it, and it cannot go on until the user answers.
+    val both = thread(id = "both", status = "running").copy(needsAttention = true)
+
+    assertEquals(listOf(ThreadState.WORKING, ThreadState.ATTENTION), groupsOf(both))
+    assertEquals(ThreadState.WORKING, ThreadState.of(both))
+  }
+
+  @Test
+  fun `a thread that waits for the user without working is only in that group`() {
+    val waiting = thread(id = "waiting", status = "idle").copy(needsAttention = true)
+
+    assertEquals(listOf(ThreadState.ATTENTION), groupsOf(waiting))
+  }
+
+  @Test
+  fun `a settled thread is settled whatever its run did`() {
+    assertEquals(
+      ThreadState.SETTLED,
+      ThreadState.of(thread(id = "failed", status = "failed", settled = true)),
+    )
   }
 
   @Test
@@ -87,14 +151,12 @@ class ThreadStateTest {
   }
 
   @Test
-  fun `a thread that waits for the user comes first of all`() {
-    val waiting = thread(id = "waiting", status = "waiting").copy(needsAttention = true)
+  fun `a thread that waits for the user is in that group and in the working one`() {
+    val waiting = thread(id = "waiting", status = "running").copy(needsAttention = true)
     val working = thread(id = "working", status = "running")
 
-    val ordered = orderThreads(listOf(working, waiting))
-
-    assertEquals(listOf("waiting", "working"), ordered.map { it.id })
-    assertEquals(ThreadState.ATTENTION, ThreadState.of(waiting))
+    assertEquals(ThreadState.WORKING, ThreadState.of(waiting))
+    assertEquals(ThreadState.WORKING, ThreadState.of(working))
   }
 
   private fun thread(
@@ -103,6 +165,7 @@ class ThreadStateTest {
     settledAt: String = "",
     latestRunCompletedAt: String = "",
     updatedAt: String = "2026-11-11T09:00:00.000Z",
+    settled: Boolean = false,
   ): ThreadSummary =
     ThreadSummary(
       id = id,
@@ -114,6 +177,7 @@ class ThreadStateTest {
       updatedAt = updatedAt,
       settledAt = settledAt,
       latestRunCompletedAt = latestRunCompletedAt,
+      settled = settled,
     )
 }
 

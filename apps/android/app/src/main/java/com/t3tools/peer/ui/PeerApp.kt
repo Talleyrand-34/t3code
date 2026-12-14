@@ -14,14 +14,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 
 @Composable
-fun PeerApp(viewModel: PeerViewModel = viewModel(), pairingLink: String? = null) {
+fun PeerApp(viewModel: PeerViewModel, pairingLink: String? = null) {
   val palette = LocalPeerPalette.current
 
   LaunchedEffect(pairingLink) {

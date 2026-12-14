@@ -121,6 +121,7 @@ fun ThreadScreen(viewModel: PeerViewModel, modifier: Modifier = Modifier) {
         subagents = viewModel.subagents,
         collapsed = viewModel.subagentsCollapsed,
         onToggle = viewModel::toggleSubagents,
+        onOpen = viewModel::openThreadById,
       )
       LazyColumn(
         state = listState,

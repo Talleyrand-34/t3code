@@ -1,12 +1,16 @@
 package com.t3tools.peer.ui
 
 import android.app.Application
+import android.content.Intent
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.lifecycle.viewModelScope
 import com.t3tools.peer.data.PeerStore
+import com.t3tools.peer.data.ServerPairing
 import com.t3tools.peer.model.AgentApproval
 import com.t3tools.peer.model.AgentQuestion
 import com.t3tools.peer.model.AgentQuestionOption
@@ -27,17 +31,26 @@ import com.t3tools.peer.model.Photos
 import com.t3tools.peer.model.ProjectChoice
 import com.t3tools.peer.model.QueuedRun
 import com.t3tools.peer.model.StoredAttachment
+import com.t3tools.peer.model.ThreadAttention
 import com.t3tools.peer.model.SubagentSummary
+import com.t3tools.peer.model.ThreadActivity
+import com.t3tools.peer.model.ThreadActivityRow
+import com.t3tools.peer.model.ThreadAlert
 import com.t3tools.peer.model.ThreadListRow
 import com.t3tools.peer.model.ThreadMessageMatch
 import com.t3tools.peer.model.ThreadState
 import com.t3tools.peer.model.ThreadSummary
-import com.t3tools.peer.model.orderThreads
+import com.t3tools.peer.model.distinguishingPaths
+import com.t3tools.peer.model.orderListedThreads
+import com.t3tools.peer.model.threadKey
+import com.t3tools.peer.model.projectChoices
 import com.t3tools.peer.net.PeerEndpoint
 import com.t3tools.peer.net.PeerEndpoints
 import com.t3tools.peer.net.PeerException
+import com.t3tools.peer.net.PeerService
 import com.t3tools.peer.net.PeerSession
 import java.util.UUID
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -56,7 +69,7 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
 
   var screen by mutableStateOf(PeerScreen.CONNECT)
     private set
-  var serverInput by mutableStateOf(store.serverInput)
+  var serverInput by mutableStateOf(store.lastServerInput)
   var codeInput by mutableStateOf("")
   var connecting by mutableStateOf(false)
     private set
@@ -65,6 +78,17 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
   var environmentLabel by mutableStateOf("")
     private set
   var threads by mutableStateOf(emptyList<ThreadSummary>())
+    private set
+  /** Every thread the server knows, including the ones that live inside a parent. */
+  private var knownThreads = emptyMap<String, ThreadSummary>()
+
+  /**
+   * The threads the agent is working in or waiting on.
+   *
+   * The card in the notification shade says this, and it is how the user knows
+   * the app is still listening while it is in the background.
+   */
+  var activityRows by mutableStateOf(emptyList<ThreadActivityRow>())
     private set
   var openThread by mutableStateOf<ThreadSummary?>(null)
     private set
@@ -101,6 +125,9 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
   /** The project the list is narrowed to, or null for every project. */
   var selectedProjectId by mutableStateOf<String?>(null)
     private set
+  /** The groups the reader folded away in the list. */
+  var collapsedGroups by mutableStateOf(store.collapsedGroups)
+    private set
   /** What happens to a message sent while the agent is working. */
   var followUpBehavior by mutableStateOf(store.followUpBehavior)
     private set
@@ -123,16 +150,24 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
   var notice by mutableStateOf<String?>(null)
     private set
 
-  private var session: PeerSession? = null
+  /** The servers the app follows, and the connection to each. */
+  private var connections = emptyMap<String, ServerConnection>()
   private var threadStream: Int? = null
-  private var reconnectJob: Job? = null
+  /** The session the open thread's stream belongs to. */
+  private var threadStreamSession: PeerSession? = null
+  /** The reconnects that are waiting, by the server they are for. */
+  private var reconnects = emptyMap<String, Job>()
   private var reconnectAttempts = 0
   private var connectionGeneration = 0
   private var appliedLink: String? = null
   private var threadState = PeerThreadState()
   private val pendingSends = mutableListOf<PendingSend>()
-  private var projectTitles = emptyMap<String, String>()
-  private var projectRoots = emptyMap<String, String>()
+  /** The names of each server's projects, by the server that named them. */
+  private var projectTitlesByEnvironment = emptyMap<String, Map<String, String>>()
+  /** Where each server's projects live, by the server that knows. */
+  private var projectRootsByEnvironment = emptyMap<String, Map<String, String>>()
+  /** The threads each server has put away, by the server that holds them. */
+  private var archivedByEnvironment = emptyMap<String, Set<String>>()
   /** The messages the server found for the search. */
   private var messageMatches by mutableStateOf(emptyList<ThreadMessageMatch>())
   private var searchJob: Job? = null
@@ -141,23 +176,79 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
   /** The thread the app should open once the list arrives. */
   private var wantedThreadId: String? = null
 
+  /** One server the app follows. */
+  private class ServerConnection(
+    val pairing: ServerPairing,
+    val session: PeerSession,
+    /** The server's own name for the environment, or its address when it has none. */
+    val environmentId: String,
+    /**
+     * What tells this connection from the one that replaced it.
+     *
+     * A socket that closes after its connection was replaced must not take the
+     * new one down with it.
+     */
+    val token: Any,
+  )
+
   /** A message the phone sent, waiting for the server to take it. */
   private class PendingSend(val messageId: String, val line: ChatLine)
 
+  /** The servers the app is paired with. */
+  var pairedServers by mutableStateOf(store.pairings)
+    private set
+
   init {
-    // A saved session lets the app come back on its own.
-    if (store.serverInput.isNotBlank() && !store.bearerToken.isNullOrBlank()) {
-      connect()
+    // The alerts the app posted before it was closed are still on the screen.
+    PeerNotifications.restore(getApplication())
+    // A saved session lets the app come back on its own, on every server it
+    // was paired with.
+    if (pairedServers.isNotEmpty()) {
+      connectAll()
     }
   }
 
-  /** The projects the list can be narrowed to, by name. */
+  /** The names of every server's projects, gathered together. */
+  private val projectTitles: Map<String, String>
+    get() = projectTitlesByEnvironment.values.fold(emptyMap()) { all, titles -> all + titles }
+
+  /** Where every server's projects live, gathered together. */
+  private val projectRoots: Map<String, String>
+    get() = projectRootsByEnvironment.values.fold(emptyMap()) { all, roots -> all + roots }
+
+  /** The threads every server has put away, gathered together. */
+  private val archivedThreadIds: Set<String>
+    get() = archivedByEnvironment.values.flatten().toSet()
+
+  /** The connection that owns a thread, so the right server is asked. */
+  private fun sessionFor(thread: ThreadSummary): PeerSession? =
+    connections[thread.environmentId]?.session
+
+  /** The names of the servers the app is connected to. */
+  private fun refreshEnvironmentLabel() {
+    environmentLabel = connections.values.joinToString(" · ") { it.session.environmentLabel }
+  }
+
+  /** The servers the app follows, and what each of them calls itself. */
+  val environments: List<String>
+    get() = connections.values.map { it.session.environmentLabel }
+
+  /**
+   * The projects the list can be narrowed to, by name.
+   *
+   * The list comes from the server rather than from the threads on screen, so a
+   * project keeps its place in the filter even when every one of its threads is
+   * put away or belongs to a subagent.
+   */
   val projects: List<ProjectChoice>
-    get() =
-      threads
-        .map { ProjectChoice(it.projectId, it.projectTitle) }
-        .distinctBy { it.id }
-        .sortedBy { it.title.lowercase() }
+    get() = projectChoices(projectTitles, projectRoots, threads)
+
+  /**
+   * The part of each project's path that tells it from the others with the same
+   * name, so a chip says which checkout it is.
+   */
+  val projectPaths: Map<String, String>
+    get() = distinguishingPaths(projects)
 
   /**
    * The threads the list shows. A search puts the threads whose own text matches
@@ -165,7 +256,13 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
    */
   val threadRows: List<ThreadListRow>
     get() {
-      val scoped = threads.filter { selectedProjectId == null || it.projectId == selectedProjectId }
+      // The name of the server is only worth showing when there is more than
+      // one, so a phone that follows a single server does not repeat it.
+      val many = connections.size > 1
+      val scoped =
+        threads
+          .filter { selectedProjectId == null || it.projectId == selectedProjectId }
+          .map { if (many) it else it.copy(environmentLabel = "") }
       return PeerSearch.rows(scoped, PeerSearch.fold(searchQuery), messageMatches)
     }
 
@@ -254,13 +351,13 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
     threadState.markAnswered(question.requestId)
     viewModelScope.launch {
       try {
-        session?.respondToRequest(thread.id, question.requestId, mapOf(question.id to answer))
+        sessionFor(thread)?.respondToRequest(thread.id, question.requestId, mapOf(question.id to answer))
       } catch (failure: Exception) {
         error = failure.message ?: "Could not answer the agent."
       }
     }
     publishThreadState()
-    clearNotification()
+    clearAlert(thread.id)
   }
 
   /** Answers a permission the agent asked for. */
@@ -270,13 +367,13 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
     threadState.markAnswered(approval.requestId)
     viewModelScope.launch {
       try {
-        session?.respondToApproval(thread.id, approval.requestId, decision)
+        sessionFor(thread)?.respondToApproval(thread.id, approval.requestId, decision)
       } catch (failure: Exception) {
         error = failure.message ?: "Could not answer the agent."
       }
     }
     publishThreadState()
-    clearNotification()
+    clearAlert(thread.id)
   }
 
   /** Folds the list of subagents away, or opens it again. */
@@ -290,6 +387,33 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
   fun selectProject(projectId: String?) {
     selectedProjectId = projectId
   }
+
+  /** Folds a group of the list away, or opens it again. */
+  fun toggleGroup(state: ThreadState) {
+    collapsedGroups =
+      if (state in collapsedGroups) collapsedGroups - state else collapsedGroups + state
+    storeInBackground { store.collapsedGroups = collapsedGroups }
+  }
+
+  /** Keeps a server's session, and shows it in the list of servers. */
+  private fun rememberPairing(pairing: ServerPairing) {
+    pairedServers = pairedServers.filterNot { it.serverInput == pairing.serverInput } + pairing
+    storeInBackground { store.rememberPairing(pairing.serverInput, pairing.bearerToken) }
+  }
+
+  /**
+   * Writes to the store off the screen.
+   *
+   * The store keeps its secrets in encrypted preferences, and writing those is
+   * slow enough to hold the screen up when the disk is busy. The writes go one
+   * after another, so the last one is the one that stays.
+   */
+  private fun storeInBackground(write: () -> Unit) {
+    viewModelScope.launch(storeDispatcher) { write() }
+  }
+
+  /** One thread for the writes, so they keep their order. */
+  private val storeDispatcher = Dispatchers.IO.limitedParallelism(1)
 
   /**
    * Sets what the user is searching for. The thread's own text is matched here,
@@ -306,9 +430,10 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
     val query = PeerSearch.forServer(value)
     searchJob = viewModelScope.launch {
       delay(SEARCH_DEBOUNCE_MS)
-      val session = session ?: return@launch
+      val live = connections.values.map { it.session }
+      if (live.isEmpty()) return@launch
       try {
-        val matches = session.searchMessages(query)
+        val matches = live.flatMap { it.searchMessages(query) }
         if (searchQuery.trim() == query) messageMatches = matches
       } catch (cancelled: kotlinx.coroutines.CancellationException) {
         throw cancelled
@@ -324,25 +449,25 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
 
   fun chooseAppearance(value: PeerAppearance) {
     appearance = value
-    store.appearance = value
+    storeInBackground { store.appearance = value }
   }
 
   /** Sets what the user is writing, and keeps the words for the thread. */
   fun updateComposer(value: String) {
     composer = value
-    openThread?.let { store.setDraftFor(it.id, value) }
+    openThread?.let { thread -> storeInBackground { store.setDraftFor(thread.id, value) } }
   }
 
   /** Sets what happens to a message sent while the agent is working. */
   fun chooseFollowUpBehavior(value: FollowUpBehavior) {
     followUpBehavior = value
-    store.followUpBehavior = value
+    storeInBackground { store.followUpBehavior = value }
   }
 
   /** Turns the notifications on or off. */
   fun chooseNotifications(enabled: Boolean) {
     notificationsEnabled = enabled
-    store.notificationsEnabled = enabled
+    storeInBackground { store.notificationsEnabled = enabled }
   }
 
   fun showSettings() {
@@ -369,7 +494,7 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
     val checkout = checkoutOf(thread, ref) ?: return
     viewModelScope.launch {
       try {
-        val session = session ?: return@launch
+        val session = sessionFor(thread) ?: return@launch
         val switched = session.switchRef(checkout, ref.name)
         // The thread follows the checkout it runs in.
         session.updateThreadBranch(thread.id, switched, worktreeFor(thread, ref))
@@ -387,7 +512,7 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
     val checkout = checkoutOf(thread, null) ?: return
     viewModelScope.launch {
       try {
-        branches = session?.listRefs(checkout) ?: return@launch
+        branches = sessionFor(thread)?.listRefs(checkout) ?: return@launch
       } catch (failure: Exception) {
         error = failure.message ?: "Could not read the branches."
       }
@@ -433,43 +558,91 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun connect() {
-    reconnectJob?.cancel()
-    reconnectJob = null
+    for (job in reconnects.values) job.cancel()
+    reconnects = emptyMap()
     val endpoint = PeerEndpoints.parse(serverInput, codeInput)
     if (endpoint == null) {
       error = "Enter the server address, for example 192.168.1.20:3923."
       return
     }
-    if (endpoint.code.isBlank() && store.bearerToken.isNullOrBlank()) {
+    if (endpoint.code.isBlank() && store.tokenFor(endpoint.httpBaseUrl).isNullOrBlank()) {
       error = "Enter the pairing code from `t3 pair` on the host."
       return
     }
+    connectAll(endpoint)
+  }
+
+  /**
+   * Opens a connection to every server the app follows, and to the one the user
+   * just named.
+   *
+   * The phone can follow more than one server, so the threads of all of them
+   * are in one list, the way the desktop app has them.
+   */
+  private fun connectAll(extra: PeerEndpoint? = null) {
     connecting = true
     error = null
-    viewModelScope.launch { openSession(endpoint) }
+    // The service keeps the connection alive while the app is in the background,
+    // so the agent's work reaches the phone either way.
+    startService()
+    viewModelScope.launch {
+      if (extra != null) openSession(extra)
+      for (pairing in pairedServers) {
+        if (extra != null && pairing.serverInput == extra.httpBaseUrl) continue
+        val endpoint = PeerEndpoints.parse(pairing.serverInput, "") ?: continue
+        openSession(endpoint)
+      }
+      connecting = false
+      screen = PeerScreen.THREADS
+    }
+  }
+
+  /**
+   * Forgets one server, and the session it granted.
+   *
+   * Its threads go out of the list with it.
+   */
+  fun forgetPairing(serverInput: String) {
+    pairedServers = pairedServers.filterNot { it.serverInput == serverInput }
+    storeInBackground { store.forgetPairing(serverInput) }
+    val connection = connections.values.firstOrNull { it.pairing.serverInput == serverInput }
+    if (connection != null) {
+      connection.session.close()
+      connections = connections - connection.environmentId
+      knownThreads = knownThreads.filterKeys { !it.startsWith("${connection.environmentId}:") }
+      archivedByEnvironment = archivedByEnvironment - connection.environmentId
+      rebuildThreadList()
+      publishActivity()
+    }
   }
 
   fun disconnect() {
-    reconnectJob?.cancel()
-    reconnectJob = null
+    for (job in reconnects.values) job.cancel()
+    reconnects = emptyMap()
     connectionGeneration += 1
     closeThreadStream()
-    session?.close()
-    session = null
+    for (connection in connections.values) connection.session.close()
+    connections = emptyMap()
     threads = emptyList()
+    knownThreads = emptyMap()
+    archivedByEnvironment = emptyMap()
     openThread = null
     clearThread()
     environmentLabel = ""
     screen = PeerScreen.CONNECT
+    activityRows = emptyList()
+    PeerNotifications.clearAlerts(getApplication<Application>())
+    stopService()
   }
 
   /**
-   * Drops the session the host granted, so the app stops reconnecting on its own and
-   * needs a new pairing code.
+   * Drops the sessions the hosts granted, so the app stops reconnecting on its own and
+   * needs new pairing codes.
    */
-  fun forgetServer() {
+  fun forgetServers() {
     disconnect()
-    store.forgetSession()
+    pairedServers = emptyList()
+    storeInBackground { store.forgetSession() }
   }
 
   fun openThread(thread: ThreadSummary) {
@@ -479,11 +652,16 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
     clearThread()
     composer = store.draftFor(thread.id)
     screen = PeerScreen.THREAD
+    // The user is looking at this thread now, so its alert has said what it had
+    // to say.
+    clearAlert(thread.id)
     closeThreadStream()
+    val session = sessionFor(thread)
     threadStream = session?.subscribeThread(thread.id, ::onThreadItem)
+    threadStreamSession = session
     viewModelScope.launch {
       try {
-        session?.visitThread(thread.id)
+        sessionFor(thread)?.visitThread(thread.id)
       } catch (_: Exception) {
         // Reading a thread does not need the server to accept the visit.
       }
@@ -493,7 +671,7 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
   /** Opens a thread the app knows the id of, once the list has it. */
   fun openThreadById(threadId: String) {
     wantedThreadId = threadId
-    val thread = threads.firstOrNull { it.id == threadId }
+    val thread = knownThreads.values.firstOrNull { it.id == threadId }
     if (thread != null) {
       wantedThreadId = null
       openThread(thread)
@@ -530,7 +708,9 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
 
   /** The old thread must stop streaming, or its items land in the new one. */
   private fun closeThreadStream() {
-    threadStream?.let { session?.unsubscribe(it) }
+    threadStream?.let { id -> threadStreamSession?.unsubscribe(id) }
+    threadStream = null
+    threadStreamSession = null
     threadStream = null
   }
 
@@ -567,8 +747,8 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
     publishThreadState()
     viewModelScope.launch {
       try {
-        val session = session ?: throw PeerException("The connection to the server is gone.")
-        val stored = storeAttachments(thread.id, messageId, photo, file)
+        val session = sessionFor(thread) ?: throw PeerException("The connection to the server is gone.")
+        val stored = storeAttachments(session, thread.id, messageId, photo, file)
         session.sendMessage(
           threadId = thread.id,
           text = text,
@@ -591,12 +771,12 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
    * server gave back rather than the photo or the file itself.
    */
   private suspend fun storeAttachments(
+    session: PeerSession,
     threadId: String,
     messageId: String,
     photo: PhotoAttachment?,
     file: PeerFile?,
   ): List<StoredAttachment> {
-    val session = session ?: return emptyList()
     val stored = mutableListOf<StoredAttachment>()
     if (photo != null) {
       session.persistAttachment(threadId, messageId, photo)?.let { stored += it }
@@ -613,7 +793,7 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
     val run = threadState.activeRun ?: return
     viewModelScope.launch {
       try {
-        session?.interruptRun(thread.id, run.id)
+        sessionFor(thread)?.interruptRun(thread.id, run.id)
         showNotice("Stopping. The messages that wait stay waiting.")
       } catch (failure: Exception) {
         error = failure.message ?: "Could not stop the agent."
@@ -626,7 +806,7 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
     val thread = openThread ?: return
     viewModelScope.launch {
       try {
-        session?.resumeQueue(thread.id)
+        sessionFor(thread)?.resumeQueue(thread.id)
         showNotice("The queue is running again.")
       } catch (failure: Exception) {
         error = failure.message ?: "Could not resume the queue."
@@ -648,7 +828,7 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
     val thread = openThread ?: return
     viewModelScope.launch {
       try {
-        session?.cancelQueuedRun(thread.id, run.id)
+        sessionFor(thread)?.cancelQueuedRun(thread.id, run.id)
         showNotice("The message was taken out of the queue.")
       } catch (failure: Exception) {
         error = failure.message ?: "Could not remove the message."
@@ -663,7 +843,7 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
     if (trimmed.isEmpty()) return
     viewModelScope.launch {
       try {
-        session?.editQueuedRun(thread.id, run.id, trimmed)
+        sessionFor(thread)?.editQueuedRun(thread.id, run.id, trimmed)
         showNotice("The queued message was changed.")
       } catch (failure: Exception) {
         error = failure.message ?: "Could not change the message."
@@ -679,7 +859,7 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
     val thread = openThread ?: return
     viewModelScope.launch {
       try {
-        val session = session ?: return@launch
+        val session = sessionFor(thread) ?: return@launch
         val active = threadState.activeRun
         if (active == null) {
           session.startQueuedRun(thread.id, run.id)
@@ -719,14 +899,17 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
     val text = newThreadText.trim()
     val projectId = newThreadProjectId ?: return
     if (text.isEmpty()) return
-    val template = threads.firstOrNull { it.projectId == projectId }
+    val environment = environmentForProject(projectId)
+    val template = threads.firstOrNull { it.projectId == projectId && it.environmentId == environment }
     if (template?.modelSelection == null) {
       error = "This project has no thread to take the model from yet. Open one first."
       return
     }
     viewModelScope.launch {
       try {
-        val session = session ?: throw PeerException("The connection to the server is gone.")
+        val session =
+          sessionForEnvironment(environmentForProject(projectId))
+            ?: throw PeerException("The connection to the server is gone.")
         val threadId =
           session.launchThread(
             projectId = projectId,
@@ -752,7 +935,7 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
   fun setThreadArchived(thread: ThreadSummary, archived: Boolean) {
     viewModelScope.launch {
       try {
-        session?.setThreadArchived(thread.id, archived)
+        sessionFor(thread)?.setThreadArchived(thread.id, archived)
         showNotice(if (archived) "The thread was put away." else "The thread is back.")
         if (archived) {
           threads = threads.filterNot { it.id == thread.id }
@@ -769,7 +952,7 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
     if (trimmed.isEmpty()) return
     viewModelScope.launch {
       try {
-        session?.renameThread(thread.id, trimmed)
+        sessionFor(thread)?.renameThread(thread.id, trimmed)
         threads = threads.map { if (it.id == thread.id) it.copy(title = trimmed) else it }
         if (openThread?.id == thread.id) openThread = openThread?.copy(title = trimmed)
         showNotice("The thread was renamed.")
@@ -785,10 +968,10 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
     threads = threads.filterNot { it.id == thread.id }
     viewModelScope.launch {
       try {
-        session?.deleteThread(thread.id)
+        sessionFor(thread)?.deleteThread(thread.id)
         showNotice("The thread was deleted.", undo = {
           viewModelScope.launch {
-            runCatching { session?.setThreadArchived(removed.id, false) }
+            runCatching { sessionFor(removed)?.setThreadArchived(removed.id, false) }
           }
         })
       } catch (failure: Exception) {
@@ -801,7 +984,7 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
   fun setThreadSnoozed(thread: ThreadSummary, snoozed: Boolean) {
     viewModelScope.launch {
       try {
-        session?.setThreadSnoozed(thread.id, snoozed)
+        sessionFor(thread)?.setThreadSnoozed(thread.id, snoozed)
         showNotice(if (snoozed) "The thread is asleep." else "The thread is awake.")
       } catch (failure: Exception) {
         error = failure.message ?: "Could not change the thread."
@@ -813,7 +996,7 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
   fun markThreadUnread(thread: ThreadSummary) {
     viewModelScope.launch {
       try {
-        session?.markThreadUnread(thread.id)
+        sessionFor(thread)?.markThreadUnread(thread.id)
         showNotice("The thread was marked unread.")
       } catch (failure: Exception) {
         error = failure.message ?: "Could not mark the thread."
@@ -879,103 +1062,187 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
    * when the photo is about to be shown.
    */
   suspend fun attachmentUrl(attachment: StoredAttachment): String? {
-    val session = session ?: return null
+    val thread = openThread ?: return null
+    val session = sessionFor(thread) ?: return null
     return runCatching { session.attachmentUrl(attachment) }.getOrNull()
   }
 
+  /** The server a project lives on. */
+  private fun environmentForProject(projectId: String): String? =
+    projectTitlesByEnvironment.entries.firstOrNull { it.value.containsKey(projectId) }?.key
+
+  /** The connection to a server, by the environment it calls itself. */
+  private fun sessionForEnvironment(environmentId: String?): PeerSession? =
+    environmentId?.let { connections[it]?.session }
+
   private suspend fun openSession(endpoint: PeerEndpoint) {
-    val generation = ++connectionGeneration
+    val token = Any()
     try {
       val opened =
         PeerSession.connect(
           endpoint = endpoint,
           callbackScope = viewModelScope,
-          savedToken = store.bearerToken,
-          onClosed = { reason -> if (generation == connectionGeneration) onSessionClosed(reason) },
+          savedToken = store.tokenFor(endpoint.httpBaseUrl),
+          onClosed = { reason -> onSessionClosed(reason, endpoint.httpBaseUrl, token) },
         )
-      session?.close()
-      session = opened
-      threadStream = null
-      store.bearerToken = opened.bearerToken
-      store.serverInput = serverInput
+      val environmentId = opened.environmentId.ifEmpty { endpoint.httpBaseUrl }
+      val connection = ServerConnection(
+        pairing = ServerPairing(endpoint.httpBaseUrl, opened.bearerToken),
+        session = opened,
+        environmentId = environmentId,
+        token = token,
+      )
+      // The connection that was there before is let go of, and its socket is
+      // closed quietly: its own close belongs to a connection that is gone.
+      val previous = connections[environmentId]
+      connections = connections + (environmentId to connection)
+      previous?.session?.close()
+      rememberPairing(ServerPairing(endpoint.httpBaseUrl, opened.bearerToken))
       codeInput = ""
       reconnectAttempts = 0
       error = null
-      environmentLabel = opened.environmentLabel
-      threads = emptyList()
+      refreshEnvironmentLabel()
       screen = PeerScreen.THREADS
-      opened.subscribeShell(::onShellItem)
+      publishActivity()
+      opened.subscribeShell { item -> onShellItem(item, connection) }
     } catch (failure: Exception) {
       // The host may still be down, so keep trying.
-      scheduleReconnect(failure.message ?: "Could not connect to the server.")
-    } finally {
-      connecting = false
+      scheduleReconnect(failure.message ?: "Could not connect to the server.", endpoint)
     }
   }
 
   /** A dropped socket is not the end: the session outlives the connection. */
-  private fun onSessionClosed(reason: String) {
-    if (session == null) return
-    session = null
-    scheduleReconnect(reason)
+  private fun onSessionClosed(reason: String, serverInput: String, token: Any) {
+    val connection = connections.values.firstOrNull { it.pairing.serverInput == serverInput } ?: return
+    // A socket that closed after its connection was replaced is not the one
+    // that is gone.
+    if (connection.token !== token) return
+    connections = connections - connection.environmentId
+    refreshEnvironmentLabel()
+    scheduleReconnect(reason, PeerEndpoints.parse(serverInput, "") ?: return)
   }
 
-  private fun scheduleReconnect(reason: String) {
-    val endpoint = PeerEndpoints.parse(serverInput, codeInput)
-    if (endpoint == null || (endpoint.code.isBlank() && store.bearerToken.isNullOrBlank())) {
+  private fun scheduleReconnect(reason: String, endpoint: PeerEndpoint) {
+    val address = endpoint.httpBaseUrl
+    if (address.isBlank() || store.tokenFor(address).isNullOrBlank()) {
       error = "$reason Pair again to reconnect."
       screen = PeerScreen.CONNECT
       return
     }
-    if (reconnectJob?.isActive == true) return
+    // Each server waits for its own turn, so one server's wait never swallows
+    // another's.
+    if (reconnects[address]?.isActive == true) return
     val waitSeconds = minOf(60L, 1L shl minOf(reconnectAttempts, 5))
     reconnectAttempts += 1
     error = "$reason Reconnecting in ${waitSeconds}s."
-    reconnectJob = viewModelScope.launch {
-      delay(waitSeconds * 1_000)
-      reconnectJob = null
-      if (session != null) return@launch
-      openSession(endpoint)
-    }
+    reconnects =
+      reconnects +
+        (address to
+          viewModelScope.launch {
+            delay(waitSeconds * 1_000)
+            reconnects = reconnects - address
+            openSession(endpoint)
+          })
   }
 
-  private fun onShellItem(item: JSONObject) {
+  private fun onShellItem(item: JSONObject, connection: ServerConnection) {
+    val environmentId = connection.environmentId
+    val environmentLabel = connection.session.environmentLabel
+    val titles = readProjectTitles(item.optJSONObject("snapshot") ?: JSONObject())
     when (item.optString("kind")) {
       "snapshot" -> {
         val snapshot = item.optJSONObject("snapshot") ?: return
-        val titles = readProjectTitles(snapshot)
         // A snapshot that names resolved repository roots only refreshes the
-        // project metadata. The thread list stays as it was.
+        // project metadata, and it names only the projects on those roots. The
+        // thread list stays as it was, and the projects it leaves out keep the
+        // names they already had.
         if (item.has("resolvedRepositoryIdentityRoots")) {
-          if (titles.isNotEmpty() && titles != projectTitles) {
-            projectTitles = titles
-            threads = threads.map { it.copy(projectTitle = titles[it.projectId] ?: it.projectTitle) }
+          if (titles.isNotEmpty()) {
+            val known = projectTitlesByEnvironment[environmentId].orEmpty()
+            projectTitlesByEnvironment = projectTitlesByEnvironment + (environmentId to known + titles)
+            threads =
+              threads.map { thread ->
+                thread.copy(projectTitle = projectTitles[thread.projectId] ?: thread.projectTitle)
+              }
           }
           return
         }
-        projectTitles = titles
-        projectRoots = readProjectRoots(snapshot)
+        projectTitlesByEnvironment = projectTitlesByEnvironment + (environmentId to titles)
+        projectRootsByEnvironment =
+          projectRootsByEnvironment + (environmentId to readProjectRoots(snapshot))
         val collected = mutableListOf<ThreadSummary>()
-        readThreads(snapshot.optJSONArray("threads"), collected)
-        readThreads(snapshot.optJSONArray("archivedThreads"), collected)
-        threads = orderThreads(listed(collected).distinctBy { it.id })
+        readThreads(snapshot.optJSONArray("threads"), collected, environmentId, environmentLabel)
+        val archived = mutableListOf<ThreadSummary>()
+        readThreads(snapshot.optJSONArray("archivedThreads"), archived, environmentId, environmentLabel)
+        // The server's own threads replace the ones it had before, and the other
+        // servers' threads stay.
+        knownThreads =
+          knownThreads.filterKeys { !it.startsWith("$environmentId:") } +
+            (collected + archived).associateBy { threadKey(it) }
+        archivedByEnvironment =
+          archivedByEnvironment + (environmentId to archived.map { threadKey(it) }.toSet())
+        rebuildThreadList()
+        publishActivity()
         wantedThreadId?.let { openThreadById(it) }
       }
 
       "thread.updated" -> {
         val shell = item.optJSONObject("thread") ?: return
-        val summary = PeerParsing.thread(shell, projectTitles)
-        if (!summary.isListed) {
-          // A subagent belongs inside its parent, not in the list.
-          threads = threads.filterNot { it.id == summary.id }
-          return
+        val summary =
+          PeerParsing.thread(shell, projectTitles).copy(
+            environmentId = environmentId,
+            environmentLabel = environmentLabel,
+          )
+        val before = threads.associateBy { threadKey(it) }
+        knownThreads = knownThreads + (threadKey(summary) to summary)
+        rebuildThreadList()
+        publishActivity()
+        // A subagent belongs inside its parent, not in the list.
+        if (!summary.isListed) return
+        // The thread that changed, and the parents above it: a child that starts
+        // waiting makes its parent wait too.
+        for (id in affectedBy(summary)) {
+          val after = threads.firstOrNull { threadKey(it) == id } ?: continue
+          val alert = ThreadActivity.alertFor(before[id], after)
+          if (alert != null) notify(alert)
         }
-        threads = orderThreads(threads.filterNot { it.id == summary.id } + summary)
       }
 
       "thread.removed" -> {
         val id = item.optString("threadId")
-        threads = threads.filterNot { it.id == id }
+        knownThreads = knownThreads - threadKey(environmentId, id)
+        rebuildThreadList()
+        publishActivity()
+      }
+
+      // A project that appears or changes its name after the phone connected
+      // still has to be named, or the alerts name it by its id.
+      "project.updated" -> {
+        val project = item.optJSONObject("project") ?: return
+        val id = project.optString("id")
+        if (id.isEmpty()) return
+        val title = project.optString("title").ifEmpty { id }
+        val root = project.optString("workspaceRoot")
+        val known = projectTitlesByEnvironment[environmentId].orEmpty()
+        projectTitlesByEnvironment = projectTitlesByEnvironment + (environmentId to known + (id to title))
+        if (root.isNotEmpty()) {
+          val knownRoots = projectRootsByEnvironment[environmentId].orEmpty()
+          projectRootsByEnvironment = projectRootsByEnvironment + (environmentId to knownRoots + (id to root))
+        }
+        threads =
+          threads.map { thread ->
+            if (thread.projectId == id) thread.copy(projectTitle = title) else thread
+          }
+        publishActivity()
+      }
+
+      "project.removed" -> {
+        val id = item.optString("projectId")
+        if (id.isEmpty()) return
+        val known = projectTitlesByEnvironment[environmentId].orEmpty()
+        projectTitlesByEnvironment = projectTitlesByEnvironment + (environmentId to known - id)
+        val knownRoots = projectRootsByEnvironment[environmentId].orEmpty()
+        projectRootsByEnvironment = projectRootsByEnvironment + (environmentId to knownRoots - id)
       }
     }
   }
@@ -999,7 +1266,6 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (!threadState.readEvent(event)) return
         publishThreadState()
-        notifyWhenNeeded()
       }
     }
   }
@@ -1033,30 +1299,87 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
     subagentsCollapsed = threadState.subagentsCollapsed
   }
 
-  /** Takes the notification away, for work the user has seen. */
-  private fun clearNotification() {
-    PeerNotifications.clear(getApplication<Application>())
+  /** Takes one thread's alert away, for work the user has seen. */
+  private fun clearAlert(threadId: String) {
+    PeerNotifications.clearAlert(getApplication<Application>(), threadId)
   }
 
-  /** Tells the user about the agent that needs them. */
-  private fun notifyWhenNeeded() {
+  /**
+   * Says that the agent needs the user, or that its work ended.
+   *
+   * Nothing is said about the thread the user is looking at, because they can
+   * see it. A thread that is open but out of sight still says it, because the
+   * user is not there to look.
+   */
+  private fun notify(alert: ThreadAlert) {
     if (!notificationsEnabled) return
-    val thread = openThread ?: return
-    val approval = threadState.pendingApproval
-    val question = threadState.pendingQuestion
-    val context = getApplication<Application>()
-    when {
-      approval != null ->
-        PeerNotifications.postNeedsAttention(context, thread.id, thread.title, "Approve")
-      question != null ->
-        PeerNotifications.postNeedsAttention(context, thread.id, thread.title, "Answer")
-      else -> return
-    }
+    if (alert.threadId == openThread?.id && inFrontOfUser()) return
+    PeerNotifications.postAlerts(getApplication<Application>(), listOf(alert))
   }
 
-  /** Subagents and side chats live inside their parent, never in the list. */
-  private fun listed(threads: List<ThreadSummary>): List<ThreadSummary> =
-    threads.filter { it.isListed }
+  /** Whether the user has the app in front of them. */
+  private fun inFrontOfUser(): Boolean =
+    ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+
+  /**
+   * Publishes what the agent is doing, so the card in the shade says it.
+   *
+   * The card itself is the service's foreground notification, so the service
+   * reposts it. The app only says what the work is.
+   */
+  private fun publishActivity() {
+    activityRows =
+      threads.mapNotNull { thread ->
+        val phase = ThreadActivity.phaseOf(thread)
+        if (!ThreadActivity.isHappening(phase)) {
+          null
+        } else {
+          ThreadActivityRow(
+            threadId = thread.id,
+            title = thread.title.ifEmpty { "Thread" },
+            projectTitle = thread.projectTitle.ifEmpty { "T3 Code" },
+            phase = phase,
+          )
+        }
+      }
+  }
+
+  /** Keeps the app connected in the background, where the agent's work reaches it. */
+  private fun startService() {
+    val context = getApplication<Application>()
+    runCatching { context.startForegroundService(Intent(context, PeerService::class.java)) }
+  }
+
+  /** Stops the background connection, for a user who disconnected. */
+  private fun stopService() {
+    val context = getApplication<Application>()
+    runCatching { context.stopService(Intent(context, PeerService::class.java)) }
+  }
+
+  /**
+   * Puts the list together again.
+   *
+   * A thread the user put away stays out, a subagent lives inside its parent,
+   * and a thread that waits for the user waits because of what it asks itself
+   * or because of what a child of it asks.
+   */
+  private fun rebuildThreadList() {
+    threads = orderListedThreads(knownThreads.values, archivedThreadIds)
+  }
+
+  private fun threadKey(environmentId: String, threadId: String): String =
+    "$environmentId:$threadId"
+
+  /** The thread that changed, and the parents above it. */
+  private fun affectedBy(thread: ThreadSummary): List<String> {
+    val ids = mutableListOf(threadKey(thread))
+    var parentId = thread.parentThreadId
+    while (parentId.isNotEmpty() && !ids.contains(threadKey(thread.environmentId, parentId))) {
+      ids += threadKey(thread.environmentId, parentId)
+      parentId = knownThreads[threadKey(thread.environmentId, parentId)]?.parentThreadId.orEmpty()
+    }
+    return ids
+  }
 
   private fun readProjectTitles(snapshot: JSONObject): Map<String, String> {
     val titles = mutableMapOf<String, String>()
@@ -1082,11 +1405,20 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
     return roots
   }
 
-  private fun readThreads(array: org.json.JSONArray?, into: MutableList<ThreadSummary>) {
+  private fun readThreads(
+    array: org.json.JSONArray?,
+    into: MutableList<ThreadSummary>,
+    environmentId: String,
+    environmentLabel: String,
+  ) {
     if (array == null) return
     for (index in 0 until array.length()) {
       val shell = array.optJSONObject(index) ?: continue
-      into += PeerParsing.thread(shell, projectTitles)
+      into +=
+        PeerParsing.thread(shell, projectTitles).copy(
+          environmentId = environmentId,
+          environmentLabel = environmentLabel,
+        )
     }
   }
 
@@ -1094,8 +1426,8 @@ class PeerViewModel(application: Application) : AndroidViewModel(application) {
     super.onCleared()
     searchJob?.cancel()
     noticeJob?.cancel()
-    // The app is gone, so the socket has nothing to talk to.
-    session?.close()
-    session = null
+    // The app is gone, so the sockets have nothing to talk to.
+    for (connection in connections.values) connection.session.close()
+    connections = emptyMap()
   }
 }

@@ -20,7 +20,12 @@ data class ThreadListRow(
   val snippet: String = "",
   /** Null for a row that is not a hit, which is every row outside a search. */
   val source: SearchSource? = null,
-  /** The group the row belongs to: needs you, working, finished or idle. */
+  /**
+   * The group the row is listed under: working, needs you, finished or idle.
+   *
+   * A thread that is working and waits for the user is listed under both, so it
+   * has a row in each.
+   */
   val state: ThreadState = ThreadState.IDLE,
 )
 
@@ -93,11 +98,15 @@ object PeerSearch {
               match != null -> SearchSource.MESSAGE
               else -> null
             },
-          state = ThreadState.of(thread),
         )
       }
-    return ThreadState.ORDER.flatMap { state ->
-      rows.filter { it.state == state }.sortedWith(rowOrder)
+    // A thread that is working and waits for the user is listed under both
+    // groups, so it has a row in each.
+    return ThreadState.ORDER.flatMap { group ->
+      rows
+        .filter { group in groupsOf(it.thread) }
+        .map { it.copy(state = group) }
+        .sortedWith(rowOrder)
     }
   }
 

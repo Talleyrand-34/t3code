@@ -15,6 +15,7 @@ import { AiError, McpProtocol, McpSchema, McpServer, Tool, Toolkit } from "effec
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import {
   DeviceToolError,
+  Esp32ToolError,
   OrchestratorMcpFailure,
   PreviewAutomationError,
   ProviderInteractionMode,
@@ -31,6 +32,7 @@ import * as DeviceService from "../device/DeviceService.ts";
 import * as HtmlRender from "../htmlRender/HtmlRender.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as AnalyticsService from "../telemetry/AnalyticsService.ts";
 import {
@@ -78,6 +80,13 @@ import {
 } from "./toolkits/device/tools.ts";
 import * as HtmlHandlers from "./toolkits/html/handlers.ts";
 import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolkits/html/tools.ts";
+import * as Esp32Handlers from "./toolkits/esp32/handlers.ts";
+import {
+  Esp32ScreenshotTool,
+  Esp32ScreenshotToolkit,
+  Esp32StandardToolkit,
+} from "./toolkits/esp32/tools.ts";
+import * as Esp32Service from "../esp32/Esp32Service.ts";
 import { requestUrl } from "../requestUrl.ts";
 
 const mcpResourceMetadataUrl = (request: HttpServerRequest.HttpServerRequest) =>
@@ -803,6 +812,34 @@ const registerDeviceScreenshot = Effect.fn("McpHttpServer.registerDeviceScreensh
 
 const isOrchestratorMcpFailure = Schema.is(OrchestratorMcpFailure);
 const isDeviceToolError = Schema.is(DeviceToolError);
+const isEsp32ToolError = Schema.is(Esp32ToolError);
+
+const registerEsp32Screenshot = Effect.fn("McpHttpServer.registerEsp32Screenshot")(function* () {
+  const esp32 = yield* Esp32Service.Esp32Service;
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const projects = yield* ProjectService.ProjectService;
+  const built = yield* decodeAsAdvertised(Esp32ScreenshotToolkit);
+  yield* registerImageTool(
+    Esp32ScreenshotTool,
+    (payload) =>
+      built
+        .handle("esp32_screenshot", payload)
+        .pipe(Stream.unwrap, Stream.run(Sink.last()), Effect.flatMap(Effect.fromOption)),
+    (effect) =>
+      effect.pipe(
+        Effect.provideService(Esp32Service.Esp32Service, esp32),
+        Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
+        Effect.provideService(ProjectService.ProjectService, projects),
+      ),
+    "screenshot",
+    (error) => {
+      if (!isEsp32ToolError(error)) {
+        return isOrchestratorMcpFailure(error) ? error.message : "ESP32 screenshot failed.";
+      }
+      return error.message;
+    },
+  );
+});
 
 const registerHtmlPreview = Effect.fn("McpHttpServer.registerHtmlPreview")(function* () {
   const htmlRender = yield* HtmlRender.HtmlRender;
@@ -1207,6 +1244,21 @@ export const layerDeviceToolkit = Layer.mergeAll(
   layerDeviceScreenshotRegistration,
 );
 
+const layerEsp32StandardToolkitRegistration = toolkitRegistration(
+  Esp32StandardToolkit,
+  Esp32Handlers.layerStandard,
+);
+
+const layerEsp32ScreenshotRegistration = imageToolRegistration(
+  registerEsp32Screenshot(),
+  Esp32Handlers.layerScreenshot,
+);
+
+export const layerEsp32Toolkit = Layer.mergeAll(
+  layerEsp32StandardToolkitRegistration,
+  layerEsp32ScreenshotRegistration,
+).pipe(Layer.provide(Esp32Service.layer));
+
 /**
  * `McpServer` for in-process calls, which provide `McpInvocationContext`
  * around `callTool` as the auth middleware does for each /mcp request.
@@ -1248,6 +1300,7 @@ export const layerTools = Layer.mergeAll(
   layerWorktreeToolkitRegistration,
   layerPullRequestsToolkit,
   layerDeviceToolkit,
+  layerEsp32Toolkit,
   layerHtmlToolkit,
 );
 
